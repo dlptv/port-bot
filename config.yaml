@@ -1,0 +1,37 @@
+portfolio:
+  holdings:
+    - name: "Vanguard FTSE All-World UCITS ETF (VWCE)"
+      ticker: "VWCE.DE"
+      allocation_pct: 40
+      value_eur: 41000
+      type: "etf"
+      sectors: "global_equity"
+    - name: "Amazon.com Inc"
+      ticker: "AMZN"
+      allocation_pct: 10
+      value_eur: 10000
+      type: "single_stock"
+      sectors: "us_tech,cloud,retail"
+      notes: "EMPLOYER CORRELATION — user works at AWS. Double exposure risk."
+    - name: "Gold (Xetra-Gold or equivalent)"
+      ticker: "4GLD.DE"
+      allocation_pct: 10
+      value_eur: 10000
+      type: "commodity"
+    - name: "Bonds (aggregate)"
+      allocation_pct: 5
+      value_eur: 5000
+      type: "bonds"
+    - name: "Cash (DKB)"
+      allocation_pct: 35
+      value_eur: 36000
+      type: "cash"
+      notes: "DRAG — uninvested cash losing 2-3% real/year"
+  total_value_eur: 103000
+  currency: "EUR"
+  tax_residence: "Germany"
+  tax_notes:
+    - "Sparerpauschbetrag: 1,000 EUR (married couple 2,000 EUR)"
+    - "Vorabpauschale applies to VWCE accumulating ETF"
+    - "Abgeltungssteuer: 26.375% (25% + Soli + optional Kirchensteuer)"
+    - "Partial exemption (Teilfreistellung) 30% for equity ETFs"

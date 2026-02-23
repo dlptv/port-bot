@@ -1,0 +1,15 @@
+[Unit]
+Description=Portfolio Intelligence Agent
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/portfolio-agent
+Environment=PATH=/home/ubuntu/portfolio-agent/venv/bin:/usr/bin
+ExecStart=/home/ubuntu/portfolio-agent/venv/bin/python main.py
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
