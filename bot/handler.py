@@ -18,7 +18,7 @@ import anthropic
 from analysis.screenshot_analyzer import analyze_screenshots
 from analysis.indicators import get_breached_thresholds
 from storage.db import upsert_holdings, get_all_holdings, get_total_portfolio_value
-from output.recommendations import on_threshold_breach
+from output.recommendations import on_threshold_breach, on_threshold_batch
 from utils.telegram import send_message, _escape
 
 logger = logging.getLogger(__name__)
@@ -41,10 +41,38 @@ def handle_portfolio_update(images: list[bytes], text: str | None, chat_id: int)
             _handle_check()
         elif cmd == "/status":
             _handle_status()
+        elif cmd == "/backtest":
+            parts = text.strip().split()
+            if len(parts) < 2:
+                send_message(
+                    "Usage: /backtest YYYY-MM-DD\n"
+                    "Example: /backtest 2024-06-01\n\n"
+                    "Simulates what the agent would have recommended on that date "
+                    "using only data available then. Score it later with /backtest-eval."
+                )
+            else:
+                _handle_backtest(parts[1])
+        elif cmd == "/backtest-eval":
+            _handle_backtest_eval()
+        elif cmd == "/backtest-score":
+            _handle_backtest_score()
         elif cmd == "/start":
-            send_message("Portfolio Intelligence Agent is running. Send a screenshot to update holdings, /check to run signals, /status to see portfolio.")
+            send_message(
+                "Portfolio Intelligence Agent is running.\n\n"
+                "Commands:\n"
+                "  /check — run signal check now\n"
+                "  /status — portfolio summary\n"
+                "  /backtest YYYY-MM-DD — historical scenario\n"
+                "  /backtest-eval — score pending backtests\n"
+                "  /backtest-score — accuracy summary\n\n"
+                "Send a screenshot or text to update holdings."
+            )
         elif cmd.startswith("/"):
-            send_message("Commands: /check (run signals now), /status (portfolio summary). Send a screenshot or text to update holdings.")
+            send_message(
+                "Commands: /check, /status, /backtest YYYY-MM-DD, "
+                "/backtest-eval, /backtest-score. "
+                "Send a screenshot or text to update holdings."
+            )
         else:
             _handle_text_update(text)
         return
@@ -115,19 +143,15 @@ def _handle_check():
             send_message("No threshold breaches detected. All indicators within normal ranges.")
             return
 
-        sent = 0
-        for breach in breaches:
-            if on_threshold_breach(breach, ignore_cooldown=True):
-                sent += 1
-
-        if sent == 0:
+        sent = on_threshold_batch(breaches, ignore_cooldown=True)
+        if not sent:
             names = ", ".join(b["code"] for b in breaches)
             send_message(
                 f"{len(breaches)} breach(es) detected ({names}) but "
                 f"recommendation generation failed. Check logs."
             )
         else:
-            send_message(f"Done. {sent} recommendation(s) sent for {len(breaches)} breach(es).")
+            send_message(f"Done. {len(breaches)} breach(es) batched into one recommendation.")
     except Exception as e:
         logger.error("/check failed: %s", e)
         send_message(f"Check failed: {_escape(str(e))}")
@@ -188,6 +212,98 @@ Return format:
   "extraction_notes": "any assumptions made"
 }}
 """
+
+
+def _handle_backtest(date_str: str):
+    """Run a historical backtest for the given date and send the recommendation."""
+    import re
+    if not re.match(r'^\d{4}-\d{2}-\d{2}$', date_str):
+        send_message("Invalid date format. Use YYYY-MM-DD, e.g. /backtest 2024-06-01")
+        return
+
+    send_message(f"Running historical backtest for {date_str}...")
+    try:
+        from analysis.backtest import run_backtest
+        pred_id = run_backtest(date_str)
+        if pred_id:
+            from storage.db import get_connection
+            conn = get_connection()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM backtest_predictions WHERE id = ?", (pred_id,)
+                ).fetchone()
+            finally:
+                conn.close()
+            if row:
+                rec_text = row["recommendation_text"]
+                send_message(
+                    f"<b>Backtest: {date_str}</b> (id={pred_id})\n\n{rec_text}\n\n"
+                    f"<i>Use /backtest-eval to score this once ≥90 days have passed.</i>",
+                )
+            else:
+                send_message(f"Backtest stored (id={pred_id}) but could not retrieve text.")
+        else:
+            send_message(
+                f"Backtest for {date_str} failed — insufficient data for that date "
+                f"or API error. Check logs."
+            )
+    except Exception as e:
+        logger.error("Backtest command failed for %s: %s", date_str, e)
+        send_message(f"Backtest failed: {_escape(str(e))}")
+
+
+def _handle_backtest_eval():
+    """Evaluate pending backtest predictions and update agent memory."""
+    send_message("Scoring pending backtest predictions...")
+    try:
+        from analysis.backtest import evaluate_pending_backtests
+        from memory.agent_memory import append_backtest_lessons
+        evaluations = evaluate_pending_backtests()
+        if not evaluations:
+            send_message(
+                "No backtest predictions ready to evaluate yet.\n"
+                "Predictions need ≥90 days of market data after the backtest date."
+            )
+            return
+
+        append_backtest_lessons(evaluations)
+
+        lines = [f"<b>Backtest evaluation — {len(evaluations)} prediction(s)</b>\n"]
+        for ev in evaluations:
+            if ev["outcome_correct"] == 1:
+                tag = "CORRECT"
+            elif ev["outcome_correct"] == -1:
+                tag = "WRONG"
+            else:
+                tag = "MIXED"
+            note_preview = ev["outcome_note"].replace("\n", " ")[:120]
+            lines.append(f"  {ev['as_of_date']} [{ev['confidence']}]: {tag}\n  {note_preview}")
+
+        lines.append("\n<i>Lessons distilled into agent memory — active for future recommendations.</i>")
+        send_message("\n".join(lines))
+    except Exception as e:
+        logger.error("/backtest-eval failed: %s", e)
+        send_message(f"Evaluation failed: {_escape(str(e))}")
+
+
+def _handle_backtest_score():
+    """Send accuracy stats across all evaluated backtests."""
+    try:
+        from analysis.backtest import backtest_score_summary
+        s = backtest_score_summary()
+        if s["total"] == 0:
+            send_message("No evaluated backtest predictions yet. Run /backtest then /backtest-eval.")
+            return
+        acc = f"{s['accuracy_pct']}%" if s["accuracy_pct"] is not None else "—"
+        send_message(
+            f"<b>Backtest accuracy</b>\n\n"
+            f"Total evaluated: {s['total']}\n"
+            f"Correct: {s['correct']} | Mixed: {s['mixed']} | Wrong: {s['wrong']}\n"
+            f"Accuracy: {acc}"
+        )
+    except Exception as e:
+        logger.error("/backtest-score failed: %s", e)
+        send_message(f"Score failed: {_escape(str(e))}")
 
 
 def _handle_text_update(text: str):

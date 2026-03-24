@@ -112,24 +112,30 @@ class EDGARCollector:
     def is_new_filing(self, accession_number: str) -> bool:
         return not filing_exists(accession_number)
 
-    def download_filing_text(self, url: str) -> str | None:
-        """Download and extract text from a filing URL."""
+    def download_filing_text(self, url: str, filing_type: str = "") -> str | None:
+        """Download and extract text from a filing URL.
+
+        10-K and 10-Q use a larger limit (200k chars) so the filing agent
+        has enough document to navigate. 8-K and Form 4 are naturally short
+        and stay at the 80k cap.
+        """
         if not url:
             return None
+
+        # 10-K/10-Q are large; give the agentic analyzer more to work with.
+        char_limit = 200000 if filing_type in ("10-K", "10-Q") else 80000
 
         # Try Firecrawl first (handles complex HTML well), then raw request
         text = scrape(url)
         if text:
-            # Truncate to 80,000 chars for Claude context management
-            if len(text) > 80000:
-                mid = 80000 // 2
+            if len(text) > char_limit:
+                mid = char_limit // 2
                 text = text[:mid] + "\n\n[... TRUNCATED ...]\n\n" + text[-mid:]
             return text
 
         # Fallback: raw HTML fetch
         raw = self._request_text(url)
         if raw:
-            # Basic HTML stripping
             from html.parser import HTMLParser
             from io import StringIO
 
@@ -155,8 +161,8 @@ class EDGARCollector:
             stripper.feed(raw)
             text = stripper.result.getvalue()
 
-            if len(text) > 80000:
-                mid = 80000 // 2
+            if len(text) > char_limit:
+                mid = char_limit // 2
                 text = text[:mid] + "\n\n[... TRUNCATED ...]\n\n" + text[-mid:]
             return text
 
@@ -199,7 +205,7 @@ class EDGARCollector:
             logger.info("New filing: %s %s (%s)",
                         filing["ticker"], filing["filing_type"], filed_date)
 
-            raw_text = self.download_filing_text(filing["url"])
+            raw_text = self.download_filing_text(filing["url"], filing["filing_type"])
             time.sleep(1)  # SEC rate limit
 
             inserted = insert_filing(

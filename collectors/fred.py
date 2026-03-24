@@ -24,6 +24,8 @@ INDICATORS = {
         "unit": "percent",
         "alert_below": 0.10,
         "alert_above": None,
+        "value_min": -5.0,
+        "value_max": 10.0,
         "context": (
             "Inverted yield curve preceded 7/9 recessions since 1970. "
             "Impacts: all equity positions face drawdown risk."
@@ -34,6 +36,8 @@ INDICATORS = {
         "unit": "percent",
         "alert_below": 0.0,
         "alert_above": None,
+        "value_min": -5.0,
+        "value_max": 10.0,
         "context": "Near-term forward spread. Inversion signals Fed is too tight.",
     },
     "UNRATE": {
@@ -41,6 +45,8 @@ INDICATORS = {
         "unit": "percent",
         "alert_below": None,
         "alert_above": 4.5,
+        "value_min": 0.0,
+        "value_max": 25.0,
         "context": (
             "Rising unemployment historically precedes equity drawdowns. "
             "Sahm Rule: recession likely if 3mo avg rises 0.5pp above 12mo low."
@@ -51,6 +57,8 @@ INDICATORS = {
         "unit": "thousands",
         "alert_below": None,
         "alert_above": 300000,
+        "value_min": 100000,
+        "value_max": 7000000,
         "context": "Weekly leading indicator. Sustained above 300k = labor market weakening.",
     },
     "CPIAUCSL": {
@@ -58,6 +66,8 @@ INDICATORS = {
         "unit": "index",
         "alert_below": None,
         "alert_above": None,
+        "value_min": 50.0,
+        "value_max": 500.0,
         "context": "Headline inflation. Rising CPI = Fed hawkish = equity headwind.",
     },
     "PCEPILFE": {
@@ -65,23 +75,30 @@ INDICATORS = {
         "unit": "index",
         "alert_below": None,
         "alert_above": None,
+        "value_min": 50.0,
+        "value_max": 500.0,
         "context": "Fed's preferred inflation gauge. Above 3% YoY = rate hike risk.",
     },
     "UMCSENT": {
-        "name": "UMich Consumer Sentiment",
+        "name": "UMich Consumer Sentiment Index",
         "unit": "index",
         "alert_below": 65,
         "alert_above": None,
-        "context": "Consumer confidence. Below 65 = recession-level pessimism.",
+        "value_min": 40.0,   # historical min ~51 (2022), never below 40
+        "value_max": 120.0,  # historical max ~112
+        "context": "Consumer confidence index (50–100 normal range). Below 65 = recession-level pessimism.",
     },
     "MICH": {
-        "name": "UMich 1Y Inflation Expectations",
+        "name": "UMich 1Y Inflation Expectations (Percent)",
         "unit": "percent",
         "alert_below": None,
         "alert_above": 4.0,
+        "value_min": 0.5,   # expectations never below 0.5% in recorded history
+        "value_max": 15.0,  # peak was ~10% in early 1980s
         "context": (
-            "Consumer inflation expectations (1-year ahead). "
-            "Above 4% signals unanchored expectations, hawkish Fed risk."
+            "Consumer inflation expectations (1-year ahead, percent). "
+            "Above 4% signals unanchored expectations, hawkish Fed risk. "
+            "Normal range 2–4%. NOT the same as Consumer Sentiment (UMCSENT)."
         ),
     },
     "VIXCLS": {
@@ -89,6 +106,8 @@ INDICATORS = {
         "unit": "index",
         "alert_below": None,
         "alert_above": 25,
+        "value_min": 5.0,
+        "value_max": 90.0,
         "context": (
             "VIX > 25 = market stress. VIX > 35 = panic. "
             "Pause new equity deployment during elevated VIX."
@@ -99,6 +118,8 @@ INDICATORS = {
         "unit": "percent",
         "alert_below": None,
         "alert_above": None,
+        "value_min": 0.0,
+        "value_max": 25.0,
         "context": "Fed policy rate. Direction matters more than level.",
     },
     "DTWEXBGS": {
@@ -106,6 +127,8 @@ INDICATORS = {
         "unit": "index",
         "alert_below": None,
         "alert_above": None,
+        "value_min": 50.0,
+        "value_max": 200.0,
         "context": (
             "Strong USD = headwind for non-US earnings in All-World ETF. "
             "Weak USD = tailwind for EUR-based investor holding USD assets."
@@ -116,6 +139,8 @@ INDICATORS = {
         "unit": "percent",
         "alert_below": None,
         "alert_above": 5.0,
+        "value_min": 0.5,
+        "value_max": 30.0,
         "context": (
             "High yield spread widening = credit market stress = risk-off. "
             "Above 5% historically precedes equity corrections."
@@ -126,7 +151,48 @@ INDICATORS = {
         "unit": "billions_usd",
         "alert_below": None,
         "alert_above": None,
+        "value_min": 1000.0,    # always above $1T since the 1980s
+        "value_max": 50000.0,
         "context": "Money supply growth/contraction. Declining M2 = liquidity tightening.",
+    },
+    "NFCI": {
+        "name": "Chicago Fed National Financial Conditions Index",
+        "unit": "index",
+        "alert_below": None,
+        "alert_above": 0.5,
+        "value_min": -3.0,
+        "value_max": 10.0,
+        "context": (
+            "Weekly composite of ~105 financial variables. "
+            "0 = average conditions; positive = tighter than average (risk-off); "
+            "negative = looser than average. Above 0.5 = significant stress."
+        ),
+    },
+    "SAHMREALTIME": {
+        "name": "Sahm Rule Recession Indicator (Real-time)",
+        "unit": "percent",
+        "alert_below": None,
+        "alert_above": 0.5,
+        "value_min": -1.0,
+        "value_max": 5.0,
+        "context": (
+            "Rises when 3-month average unemployment is 0.5pp above its 12-month low. "
+            "Above 0.5 has preceded every recession since 1970. "
+            "Directly actionable: breach = reduce equity exposure, deploy into cash/gold."
+        ),
+    },
+    "RECPROUSM156N": {
+        "name": "US Recession Probability (Smoothed)",
+        "unit": "percent",
+        "alert_below": None,
+        "alert_above": 30.0,
+        "value_min": 0.0,
+        "value_max": 100.0,
+        "context": (
+            "Smoothed recession probability from Hamilton (2011) probit model. "
+            "Above 30% = elevated risk. Above 70% = recession likely. "
+            "Lags real-time indicators but confirms cycle regime."
+        ),
     },
 }
 
@@ -182,6 +248,20 @@ class FREDCollector:
             if obs["value"] == ".":
                 continue
             value = float(obs["value"])
+
+            # Sanity-check against known valid ranges to reject bad FRED data
+            v_min = meta.get("value_min")
+            v_max = meta.get("value_max")
+            if (v_min is not None and value < v_min) or (v_max is not None and value > v_max):
+                logger.warning(
+                    "Skipping out-of-range value for %s on %s: %.4f "
+                    "(expected %.1f–%.1f). Possible FRED data quality issue.",
+                    indicator_code, obs["date"], value,
+                    v_min if v_min is not None else float("-inf"),
+                    v_max if v_max is not None else float("inf"),
+                )
+                continue
+
             entry = {
                 "source": "fred",
                 "indicator_code": indicator_code,

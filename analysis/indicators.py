@@ -17,13 +17,18 @@ ALL_INDICATORS.update({k: {**v, "source": "fred"} for k, v in FRED_INDICATORS.it
 ALL_INDICATORS.update({k: {**v, "source": "ecb"} for k, v in ECB_INDICATORS.items()})
 
 
-def analyze_indicator(code: str) -> dict | None:
-    """Full analysis for a single indicator: value, trend, threshold, direction."""
+def analyze_indicator(code: str, as_of_date: str | None = None) -> dict | None:
+    """Full analysis for a single indicator: value, trend, threshold, direction.
+
+    as_of_date: if set, treat that date as 'now' — only data on or before that
+    date is visible, and trend windows are anchored to it. Enables point-in-time
+    backtesting without look-ahead bias.
+    """
     meta = ALL_INDICATORS.get(code)
     if not meta:
         return None
 
-    history = get_indicator_history(code, limit=365)
+    history = get_indicator_history(code, limit=365, as_of_date=as_of_date)
     if not history:
         return None
 
@@ -31,11 +36,11 @@ def analyze_indicator(code: str) -> dict | None:
     latest_value = latest["value"]
     latest_date = latest["date"]
 
-    now = datetime.utcnow()
+    ref_dt = datetime.fromisoformat(as_of_date) if as_of_date else datetime.utcnow()
     cutoffs = {
-        "3m": (now - timedelta(days=90)).strftime("%Y-%m-%d"),
-        "6m": (now - timedelta(days=180)).strftime("%Y-%m-%d"),
-        "12m": (now - timedelta(days=365)).strftime("%Y-%m-%d"),
+        "3m": (ref_dt - timedelta(days=90)).strftime("%Y-%m-%d"),
+        "6m": (ref_dt - timedelta(days=180)).strftime("%Y-%m-%d"),
+        "12m": (ref_dt - timedelta(days=365)).strftime("%Y-%m-%d"),
     }
 
     result = {
@@ -128,25 +133,25 @@ def analyze_indicator(code: str) -> dict | None:
     return result
 
 
-def analyze_all() -> dict[str, dict]:
-    """Analyze all tracked indicators."""
+def analyze_all(as_of_date: str | None = None) -> dict[str, dict]:
+    """Analyze all tracked indicators. Pass as_of_date for point-in-time backtesting."""
     results = {}
     for code in ALL_INDICATORS:
-        analysis = analyze_indicator(code)
+        analysis = analyze_indicator(code, as_of_date=as_of_date)
         if analysis:
             results[code] = analysis
     return results
 
 
-def get_breached_thresholds() -> list[dict]:
+def get_breached_thresholds(as_of_date: str | None = None) -> list[dict]:
     """Return only indicators that have breached thresholds."""
-    all_analysis = analyze_all()
+    all_analysis = analyze_all(as_of_date=as_of_date)
     return [a for a in all_analysis.values() if a["threshold_breached"]]
 
 
-def get_watched_indicators() -> list[dict]:
+def get_watched_indicators(as_of_date: str | None = None) -> list[dict]:
     """Return indicators near thresholds (WATCH zone)."""
-    all_analysis = analyze_all()
+    all_analysis = analyze_all(as_of_date=as_of_date)
     return [a for a in all_analysis.values()
             if a["near_threshold"] or a["threshold_breached"]]
 
@@ -160,3 +165,45 @@ def format_trend_arrow(value: float | None) -> str:
     elif value < -0.01:
         return "▼"
     return "─"
+
+
+def macro_cycle_label(all_data: dict) -> str:
+    """Derive a single cycle-phase label from the current macro state dict."""
+    cycle_stressed = sum(
+        1 for c in ["UNRATE", "ICSA", "UMCSENT", "VIXCLS"]
+        if all_data.get(c, {}).get("threshold_breached") or all_data.get(c, {}).get("near_threshold")
+    )
+    curve_breached = (
+        all_data.get("T10Y2Y", {}).get("threshold_breached", False) or
+        all_data.get("T10YFF", {}).get("threshold_breached", False)
+    )
+    conditions_breached = all_data.get("BAMLH0A0HYM2", {}).get("threshold_breached", False)
+    unrate_breached = all_data.get("UNRATE", {}).get("threshold_breached", False)
+    vix_breached = all_data.get("VIXCLS", {}).get("threshold_breached", False)
+
+    if curve_breached and (unrate_breached or vix_breached or conditions_breached):
+        return "Contraction / Recession Risk"
+    if cycle_stressed >= 2 or conditions_breached:
+        return "Stress / Risk-Off"
+    if cycle_stressed >= 1 or curve_breached:
+        return "Late Cycle / Caution"
+    return "Expansion"
+
+
+def compute_macro_fingerprint(as_of_date: str | None = None) -> str:
+    """Return a stable string representing the current macro state.
+
+    Captures which indicators are breached or in the watch zone, plus the
+    direction of key indicators. Used to detect whether macro conditions
+    changed since the last recommendation, so repeat signals on identical
+    data can be suppressed.
+    """
+    all_data = analyze_all(as_of_date=as_of_date)
+    breached = sorted(c for c, d in all_data.items() if d.get("threshold_breached"))
+    watched = sorted(
+        c for c, d in all_data.items()
+        if d.get("near_threshold") and not d.get("threshold_breached")
+    )
+    key_codes = ["UMCSENT", "VIXCLS", "T10Y2Y", "UNRATE", "FEDFUNDS", "CPIAUCSL", "PCEPILFE"]
+    directions = {c: all_data[c].get("direction", "?") for c in key_codes if c in all_data}
+    return f"breached={breached}|watched={watched}|dir={sorted(directions.items())}"

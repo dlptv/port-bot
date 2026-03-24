@@ -28,10 +28,15 @@ from collectors.prices import PricesCollector
 from collectors.edgar import EDGARCollector
 from collectors.policy import PolicyCollector
 from collectors.central_bank import CentralBankCollector
+from collectors.search import fetch_6h_news, fetch_24h_news
+from collectors.earnings_calendar import check_upcoming_earnings
 from analysis.indicators import get_breached_thresholds
 from analysis.filing_analyzer import analyze_filing, analyze_central_bank_minutes
 from analysis.policy_analyzer import analyze_policy_event
-from output.recommendations import on_threshold_breach, on_filing_signal, on_policy_signal
+from output.recommendations import (
+    on_threshold_breach, on_filing_signal, on_policy_signal,
+    on_threshold_batch, on_policy_batch, on_earnings_preview,
+)
 from utils.telegram import send_message as tg_send, resolve_chat_id, poll_updates
 from bot.handler import handle_portfolio_update
 
@@ -92,16 +97,37 @@ def task_6h():
     except Exception as e:
         logger.error("Prices fetch failed: %s", e)
 
-    # 3. Check all thresholds → recommendations
+    # 3. Check all thresholds → batch recommendation (one message for all breaches)
     try:
         breaches = get_breached_thresholds()
-        for breach in breaches:
-            on_threshold_breach(breach)
-            logger.info("Threshold breach: %s = %s", breach["code"], breach["latest_value"])
+        if breaches:
+            logger.info(
+                "Threshold breaches: %s",
+                ", ".join(f"{b['code']}={b['latest_value']}" for b in breaches),
+            )
+            on_threshold_batch(breaches)
     except Exception as e:
         logger.error("Threshold check failed: %s", e)
 
-    # 4. EDGAR filings → recommendations
+    # 4. Web search news → policy analysis → batch recommendation (one message per run)
+    try:
+        search_events = fetch_6h_news()
+        policy_candidates = []
+        for event in search_events:
+            if event.get("raw_text"):
+                analysis = analyze_policy_event(
+                    event["url"], event["title"],
+                    event["source"], event["raw_text"],
+                )
+                if analysis:
+                    policy_candidates.append((event, analysis))
+        if policy_candidates:
+            on_policy_batch(policy_candidates)
+        logger.info("Search news: %d new events, %d passed gate", len(search_events), len(policy_candidates))
+    except Exception as e:
+        logger.error("Search news fetch failed: %s", e)
+
+    # 5. EDGAR filings → recommendations
     try:
         edgar = EDGARCollector()
         new_filings = edgar.process_new_filings()
@@ -117,6 +143,16 @@ def task_6h():
             logger.info("New filing: %s %s", filing["ticker"], filing["filing_type"])
     except Exception as e:
         logger.error("EDGAR fetch failed: %s", e)
+
+    # 6. Upcoming earnings preview (fires 0–5 days before AMZN earnings)
+    try:
+        for event in check_upcoming_earnings(lookahead_days=5):
+            on_earnings_preview(event)
+            logger.info(
+                "Earnings preview: %s in %d day(s)", event["ticker"], event["days_away"]
+            )
+    except Exception as e:
+        logger.error("Earnings calendar check failed: %s", e)
 
     logger.info("=== 6-HOUR TASK END ===")
 
@@ -136,11 +172,12 @@ def task_24h():
     except Exception as e:
         logger.error("ECB fetch failed: %s", e)
 
-    # 2. RSS policy feeds → recommendations
+    # 2. RSS policy feeds + 24h search + central bank → all batched into one message
+    policy_candidates = []
+
     try:
         policy = PolicyCollector()
         new_events = policy.fetch_all_feeds()
-
         for event in new_events:
             full_text = policy.fetch_full_text(event["url"])
             if full_text:
@@ -149,13 +186,25 @@ def task_24h():
                     event["source"], full_text,
                 )
                 if analysis:
-                    on_policy_signal(event, analysis)
-
+                    policy_candidates.append((event, analysis))
         logger.info("Policy feeds: %d new events", len(new_events))
     except Exception as e:
         logger.error("Policy feed fetch failed: %s", e)
 
-    # 3. Central bank minutes → recommendations
+    try:
+        search_events = fetch_24h_news()
+        for event in search_events:
+            if event.get("raw_text"):
+                analysis = analyze_policy_event(
+                    event["url"], event["title"],
+                    event["source"], event["raw_text"],
+                )
+                if analysis:
+                    policy_candidates.append((event, analysis))
+        logger.info("24h search news: %d new events", len(search_events))
+    except Exception as e:
+        logger.error("24h search news failed: %s", e)
+
     try:
         cb = CentralBankCollector()
         new_docs = cb.check_all()
@@ -165,12 +214,36 @@ def task_24h():
                     doc["url"], doc["source"], doc["raw_text"],
                 )
                 if analysis:
-                    on_policy_signal(doc, analysis)
+                    policy_candidates.append((doc, analysis))
         logger.info("Central bank: %d new documents", len(new_docs))
     except Exception as e:
         logger.error("Central bank check failed: %s", e)
 
+    if policy_candidates:
+        try:
+            on_policy_batch(policy_candidates)
+            logger.info("24h policy batch: %d candidates submitted", len(policy_candidates))
+        except Exception as e:
+            logger.error("24h policy batch failed: %s", e)
+
     logger.info("=== 24-HOUR TASK END ===")
+
+
+def task_retrospective():
+    """Weekly self-improvement: evaluate past recommendations vs actual market outcome."""
+    logger.info("=== RETROSPECTIVE TASK START ===")
+    try:
+        from analysis.retrospective import run_retrospective
+        from memory.agent_memory import append_track_record
+        outcomes = run_retrospective()
+        if outcomes:
+            append_track_record(outcomes)
+            logger.info("Retrospective complete: %d outcome(s) evaluated", len(outcomes))
+        else:
+            logger.info("Retrospective: nothing to evaluate this week")
+    except Exception as e:
+        logger.error("Retrospective task failed: %s", e)
+    logger.info("=== RETROSPECTIVE TASK END ===")
 
 
 def health_check():
@@ -202,11 +275,13 @@ def run_once(task: str):
         task_24h()
     elif task == "health":
         health_check()
+    elif task == "retro":
+        task_retrospective()
     elif task == "all":
         task_6h()
         task_24h()
     else:
-        print(f"Unknown task: {task}. Use: 6h, 24h, health, all")
+        print(f"Unknown task: {task}. Use: 6h, 24h, health, retro, all")
 
 
 def start_bot():
@@ -233,6 +308,7 @@ def run_scheduler():
     schedule.every(6).hours.do(task_6h)
     schedule.every().day.at("06:00").do(task_24h)
     schedule.every(12).hours.do(health_check)
+    schedule.every().sunday.at("08:00").do(task_retrospective)
 
     # Run 6h task immediately on startup
     task_6h()
@@ -259,6 +335,26 @@ def main():
     parser.add_argument(
         "--bot-only", action="store_true",
         help="Run only the Telegram bot (no scheduler), for testing portfolio updates",
+    )
+    parser.add_argument(
+        "--backtest", type=str, default=None, metavar="YYYY-MM-DD",
+        help="Run a historical backtest for the given date and store the prediction",
+    )
+    parser.add_argument(
+        "--backtest-eval", action="store_true",
+        help="Score pending backtest predictions (≥90 days old) and update agent memory",
+    )
+    parser.add_argument(
+        "--backtest-score", action="store_true",
+        help="Print accuracy summary across all evaluated backtest predictions",
+    )
+    parser.add_argument(
+        "--backfill", action="store_true",
+        help="Backfill DB with 5+ years of historical data (FRED, ECB, prices)",
+    )
+    parser.add_argument(
+        "--backfill-from", type=str, default="2019-01-01", metavar="YYYY-MM-DD",
+        help="Start date for backfill (default: 2019-01-01)",
     )
 
     args = parser.parse_args()
@@ -291,6 +387,58 @@ def main():
 
     if args.run:
         run_once(args.run)
+        return
+
+    if args.backtest:
+        from analysis.backtest import run_backtest
+        pred_id = run_backtest(args.backtest)
+        if pred_id:
+            print(
+                f"Backtest stored (id={pred_id}, date={args.backtest}). "
+                f"Run --backtest-eval once ≥90 days have passed to score it."
+            )
+        else:
+            print("Backtest failed — no data available for that date or API error. Check logs.")
+        return
+
+    if args.backtest_eval:
+        from analysis.backtest import evaluate_pending_backtests
+        from memory.agent_memory import append_backtest_lessons
+        evaluations = evaluate_pending_backtests()
+        if evaluations:
+            append_backtest_lessons(evaluations)
+            correct = sum(1 for e in evaluations if e["outcome_correct"] == 1)
+            wrong = sum(1 for e in evaluations if e["outcome_correct"] == -1)
+            mixed = len(evaluations) - correct - wrong
+            print(
+                f"Evaluated {len(evaluations)} backtest(s): "
+                f"{correct} correct, {mixed} mixed, {wrong} wrong. "
+                f"Lessons written to agent_memory.md."
+            )
+        else:
+            print("No backtest predictions ready to evaluate (need ≥90 days of outcome data).")
+        return
+
+    if args.backfill:
+        from collectors.backfill import run_full_backfill
+        summary = run_full_backfill(start_date=args.backfill_from)
+        print(
+            f"Backfill complete: "
+            f"FRED={summary['fred']:,} ECB={summary['ecb']:,} "
+            f"prices={summary['prices']:,} total={summary['total']:,} observations"
+        )
+        return
+
+    if args.backtest_score:
+        from analysis.backtest import backtest_score_summary
+        s = backtest_score_summary()
+        if s["total"] == 0:
+            print("No evaluated backtest predictions yet.")
+        else:
+            print(
+                f"Backtest accuracy: {s['correct']}/{s['total']} correct "
+                f"({s['accuracy_pct']}%), {s['mixed']} mixed, {s['wrong']} wrong."
+            )
         return
 
     # Default: run scheduler

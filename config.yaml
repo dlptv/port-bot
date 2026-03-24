@@ -35,3 +35,17 @@ portfolio:
     - "Vorabpauschale applies to VWCE accumulating ETF"
     - "Abgeltungssteuer: 26.375% (25% + Soli + optional Kirchensteuer)"
     - "Partial exemption (Teilfreistellung) 30% for equity ETFs"
+
+watchlist:
+  - ticker: "NVDA"
+    name: "NVIDIA Corporation"
+    type: "single_stock"
+    rationale: "AI infrastructure play — data center GPU monopoly. Would add direct AI exposure absent from current portfolio."
+  - ticker: "SLV"
+    name: "iShares Silver Trust"
+    type: "commodity"
+    rationale: "Silver hedge alongside gold — historically outperforms gold in late-cycle rallies."
+  - ticker: "VGLT"
+    name: "Vanguard Long-Term Treasury ETF"
+    type: "etf"
+    rationale: "Long-duration treasuries benefit from Fed cut acceleration. Complements EUNA bonds if rates fall faster than expected."

@@ -5,9 +5,9 @@ After=network.target
 [Service]
 Type=simple
 User=ubuntu
-WorkingDirectory=/home/ubuntu/portfolio-agent
-Environment=PATH=/home/ubuntu/portfolio-agent/venv/bin:/usr/bin
-ExecStart=/home/ubuntu/portfolio-agent/venv/bin/python main.py
+WorkingDirectory=/home/ubuntu/port-bot
+Environment=PATH=/home/ubuntu/port-bot/venv/bin:/usr/bin
+ExecStart=/home/ubuntu/port-bot/venv/bin/python main.py
 Restart=always
 RestartSec=30
 

@@ -45,6 +45,23 @@ RSS_FEEDS = {
         "source": "ecb",
         "context": "ECB monetary policy decisions, press conferences.",
     },
+    "federalreserve_monetary": {
+        "url": "https://www.federalreserve.gov/feeds/press_monetary.xml",
+        "source": "federal_reserve",
+        "context": (
+            "Federal Reserve monetary policy press releases: FOMC rate decisions, "
+            "forward guidance, quantitative easing/tightening announcements. "
+            "Highest-impact source for equity and bond positioning."
+        ),
+    },
+    "federalreserve_all": {
+        "url": "https://www.federalreserve.gov/feeds/press_all.xml",
+        "source": "federal_reserve",
+        "context": (
+            "All Federal Reserve press releases: includes bank supervision, "
+            "financial stability reports, stress test results, and regulatory actions."
+        ),
+    },
 }
 
 

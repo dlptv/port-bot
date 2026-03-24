@@ -4,23 +4,82 @@ Track portfolio holdings + benchmark indices.
 """
 
 import logging
+import os
+import time
 from datetime import datetime, timedelta
 
+import yaml
 import yfinance as yf
 import pandas as pd
 
-from storage.db import insert_indicators_batch
+from storage.db import insert_indicators_batch, get_all_holdings, get_tracked_tickers
 
 logger = logging.getLogger(__name__)
 
-TICKERS = {
-    "AMZN": {"name": "Amazon", "currency": "USD"},
-    "VWCE.DE": {"name": "Vanguard All-World ETF", "currency": "EUR"},
-    "4GLD.DE": {"name": "Xetra-Gold", "currency": "EUR"},
-    "^GSPC": {"name": "S&P 500", "currency": "USD", "benchmark": True},
-    "^STOXX50E": {"name": "Euro Stoxx 50", "currency": "EUR", "benchmark": True},
-    "EURUSD=X": {"name": "EUR/USD", "currency": None, "fx": True},
+# Base tickers always tracked regardless of portfolio contents
+_BASE_TICKERS = {
+    "^GSPC":     {"name": "S&P 500",     "currency": "USD", "benchmark": True},
+    "^STOXX50E": {"name": "Euro Stoxx 50","currency": "EUR", "benchmark": True},
+    "EURUSD=X":  {"name": "EUR/USD",      "currency": None,  "fx": True},
 }
+
+_CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config.yaml")
+
+
+def _load_config_tickers() -> dict:
+    """Load tickers from portfolio holdings and watchlist in config.yaml."""
+    tickers: dict = {}
+    try:
+        with open(_CONFIG_PATH) as f:
+            cfg = yaml.safe_load(f)
+    except Exception as e:
+        logger.warning("Could not load config.yaml for tickers: %s", e)
+        return tickers
+
+    # Portfolio holdings (skip cash/generic bonds — no ticker to fetch)
+    for h in cfg.get("portfolio", {}).get("holdings", []):
+        t = h.get("ticker")
+        if t and h.get("type") not in ("cash",):
+            tickers[t] = {"name": h.get("name", t), "currency": "EUR"}
+
+    # Watchlist candidates
+    for w in cfg.get("watchlist", []):
+        t = w.get("ticker")
+        if t:
+            tickers[t] = {"name": w.get("name", t), "currency": "USD"}
+
+    return tickers
+
+
+def build_ticker_universe() -> dict:
+    """Return the full ticker universe: base + config + DB holdings + discovered."""
+    tickers = dict(_BASE_TICKERS)
+
+    # Config-sourced (portfolio + watchlist)
+    tickers.update(_load_config_tickers())
+
+    # DB portfolio holdings (picks up runtime updates via /update command)
+    for h in get_all_holdings():
+        t = h.get("ticker")
+        if t and h.get("type") not in ("cash",) and t not in tickers:
+            tickers[t] = {"name": h.get("name", t), "currency": "EUR"}
+
+    # Dynamically discovered tickers (registered by ticker_extractor)
+    for row in get_tracked_tickers(active_only=True):
+        t = row["ticker"]
+        if t not in tickers:
+            tickers[t] = {
+                "name": row.get("name", t),
+                "currency": row.get("currency"),
+            }
+
+    return tickers
+
+
+# Keep TICKERS as a module-level alias for backwards compatibility
+# (ticker_enricher.py and other callers use TICKERS.get())
+TICKERS = _load_config_tickers()
+TICKERS.update(_BASE_TICKERS)
 
 
 class PricesCollector:
@@ -96,12 +155,14 @@ class PricesCollector:
             return None
 
     def fetch_all(self) -> dict[str, dict]:
-        """Fetch all tickers. Returns dict keyed by ticker symbol."""
+        """Fetch all tickers in the current universe. Returns dict keyed by ticker."""
+        universe = build_ticker_universe()
         results = {}
-        for ticker in TICKERS:
+        for ticker, meta in universe.items():
             data = self.fetch_ticker(ticker)
             if data:
                 results[ticker] = data
+            time.sleep(0.3)
         return results
 
     def check_fx_shock(self, threshold_pct: float = 2.0) -> dict | None:

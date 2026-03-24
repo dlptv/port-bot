@@ -92,10 +92,42 @@ CREATE TABLE IF NOT EXISTS recommendations (
     sent_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS portfolio_state (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    macro_fingerprint TEXT NOT NULL,
+    recommendation_summary TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tracked_tickers (
+    ticker TEXT PRIMARY KEY,
+    name TEXT,
+    currency TEXT,
+    source TEXT NOT NULL,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT,
+    active INTEGER DEFAULT 1
+);
+
 CREATE INDEX IF NOT EXISTS idx_indicators_code_date ON indicators(indicator_code, date);
 CREATE INDEX IF NOT EXISTS idx_filings_ticker ON filings(ticker, filed_date);
 CREATE INDEX IF NOT EXISTS idx_policy_source ON policy_events(source, published_date);
 CREATE INDEX IF NOT EXISTS idx_rec_signal ON recommendations(signal_type, signal_key, created_at);
+CREATE INDEX IF NOT EXISTS idx_portfolio_state_created ON portfolio_state(created_at);
+
+CREATE TABLE IF NOT EXISTS backtest_predictions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    as_of_date TEXT NOT NULL,
+    run_at TEXT NOT NULL,
+    signal_context TEXT NOT NULL,
+    recommendation_text TEXT NOT NULL,
+    confidence TEXT,
+    outcome_note TEXT,
+    outcome_evaluated_at TEXT,
+    outcome_correct INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_backtest_date ON backtest_predictions(as_of_date);
 """
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config.yaml")
@@ -191,15 +223,24 @@ def insert_indicators_batch(rows: list[tuple]):
         conn.close()
 
 
-def get_indicator_history(code: str, limit: int = 365) -> list[dict]:
+def get_indicator_history(code: str, limit: int = 365,
+                          as_of_date: str | None = None) -> list[dict]:
     conn = get_connection()
     try:
-        rows = conn.execute(
-            """SELECT * FROM indicators
-               WHERE indicator_code = ?
-               ORDER BY date DESC LIMIT ?""",
-            (code, limit),
-        ).fetchall()
+        if as_of_date:
+            rows = conn.execute(
+                """SELECT * FROM indicators
+                   WHERE indicator_code = ? AND date <= ?
+                   ORDER BY date DESC LIMIT ?""",
+                (code, as_of_date, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT * FROM indicators
+                   WHERE indicator_code = ?
+                   ORDER BY date DESC LIMIT ?""",
+                (code, limit),
+            ).fetchall()
         return [dict(r) for r in rows]
     finally:
         conn.close()
@@ -422,6 +463,83 @@ def get_last_successful_fetch() -> str | None:
         conn.close()
 
 
+# ----- Backtest predictions CRUD -----
+
+def insert_backtest_prediction(as_of_date: str, run_at: str,
+                                signal_context: str, recommendation_text: str,
+                                confidence: str | None) -> int:
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            """INSERT INTO backtest_predictions
+               (as_of_date, run_at, signal_context, recommendation_text, confidence)
+               VALUES (?, ?, ?, ?, ?)""",
+            (as_of_date, run_at, signal_context, recommendation_text, confidence),
+        )
+        conn.commit()
+        return cursor.lastrowid
+    finally:
+        conn.close()
+
+
+def get_pending_backtest_evaluations(min_age_days: int = 90) -> list[dict]:
+    """Return backtest predictions with no outcome yet, old enough to evaluate."""
+    conn = get_connection()
+    try:
+        cutoff = (datetime.utcnow() - timedelta(days=min_age_days)).strftime("%Y-%m-%d")
+        rows = conn.execute(
+            """SELECT * FROM backtest_predictions
+               WHERE outcome_note IS NULL AND as_of_date <= ?
+               ORDER BY as_of_date""",
+            (cutoff,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def update_backtest_outcome(prediction_id: int, outcome_note: str,
+                             outcome_correct: int, evaluated_at: str):
+    conn = get_connection()
+    try:
+        conn.execute(
+            """UPDATE backtest_predictions
+               SET outcome_note = ?, outcome_correct = ?, outcome_evaluated_at = ?
+               WHERE id = ?""",
+            (outcome_note, outcome_correct, evaluated_at, prediction_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_evaluated_backtests(limit: int = 20) -> list[dict]:
+    """Return evaluated backtest predictions, newest first."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT * FROM backtest_predictions
+               WHERE outcome_note IS NOT NULL
+               ORDER BY as_of_date DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_all_backtest_predictions() -> list[dict]:
+    """Return all backtest predictions for reporting."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM backtest_predictions ORDER BY as_of_date DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
 # ----- Portfolio holdings CRUD -----
 
 def upsert_holdings(holdings: list[dict]):
@@ -535,5 +653,114 @@ def get_recent_recommendations(signal_key: str, hours: int = 24) -> list[dict]:
             (signal_key, cutoff),
         ).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def upsert_tracked_ticker(ticker: str, name: str | None = None,
+                          currency: str | None = None,
+                          source: str = "recommendation") -> bool:
+    """Register a ticker in the tracking table. Returns True if newly inserted."""
+    conn = get_connection()
+    try:
+        now = datetime.utcnow().isoformat()
+        cursor = conn.execute(
+            """INSERT INTO tracked_tickers (ticker, name, currency, source, first_seen, last_seen)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(ticker) DO UPDATE SET last_seen=excluded.last_seen, active=1""",
+            (ticker, name or ticker, currency, source, now, now),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def get_tracked_tickers(active_only: bool = True) -> list[dict]:
+    """Return all tickers registered in the tracking table."""
+    conn = get_connection()
+    try:
+        query = "SELECT * FROM tracked_tickers"
+        if active_only:
+            query += " WHERE active = 1"
+        query += " ORDER BY first_seen"
+        rows = conn.execute(query).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_last_recommendations(limit: int = 5) -> list[dict]:
+    """Return the most recent N recommendations across all signal types."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT * FROM recommendations
+               ORDER BY created_at DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_recommendations_for_retrospective(min_age_days: int = 7,
+                                          max_age_days: int = 28) -> list[dict]:
+    """Return sent recommendations between min_age_days and max_age_days old."""
+    conn = get_connection()
+    try:
+        now = datetime.utcnow()
+        cutoff_old = (now - timedelta(days=max_age_days)).isoformat()
+        cutoff_recent = (now - timedelta(days=min_age_days)).isoformat()
+        rows = conn.execute(
+            """SELECT * FROM recommendations
+               WHERE sent_at IS NOT NULL
+               AND created_at >= ? AND created_at < ?
+               ORDER BY created_at DESC""",
+            (cutoff_old, cutoff_recent),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_any_recommendation_since(cutoff_iso: str) -> dict | None:
+    """Return the most recent recommendation created after cutoff_iso, across all signal types."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """SELECT * FROM recommendations
+               WHERE created_at >= ?
+               ORDER BY created_at DESC LIMIT 1""",
+            (cutoff_iso,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_portfolio_state() -> dict | None:
+    """Return the most recent portfolio state (fingerprint + last recommendation summary)."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM portfolio_state ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def save_portfolio_state(macro_fingerprint: str, recommendation_summary: str):
+    """Persist portfolio state after a recommendation is sent."""
+    conn = get_connection()
+    try:
+        now = datetime.utcnow().isoformat()
+        conn.execute(
+            """INSERT INTO portfolio_state (macro_fingerprint, recommendation_summary, created_at)
+               VALUES (?, ?, ?)""",
+            (macro_fingerprint, recommendation_summary, now),
+        )
+        conn.commit()
     finally:
         conn.close()

@@ -1,8 +1,13 @@
 """
 Claude-powered analysis of SEC filings and central bank minutes.
+
+10-K and 10-Q use an agentic loop with two tools so Claude can navigate
+to exactly the sections it needs rather than receiving a blind truncated dump.
+8-K and Form 4 are short enough for a single-call analysis.
 """
 
 import os
+import re
 import json
 import logging
 
@@ -134,6 +139,206 @@ FILING_PROMPTS = {
     "ecb": ECB_MINUTES_PROMPT,
 }
 
+# ---------------------------------------------------------------------------
+# Filing agent tools
+# ---------------------------------------------------------------------------
+
+_SEARCH_TOOL = {
+    "name": "search_filing",
+    "description": (
+        "Search the filing for a term and return surrounding context. "
+        "Use this to locate financial figures (AWS revenue, operating income, "
+        "free cash flow, capex), guidance language, risk factor changes, and "
+        "management commentary. Each result shows the match position in the document."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "term": {
+                "type": "string",
+                "description": (
+                    "Term to search for, e.g. 'AWS net sales', 'operating income', "
+                    "'risk factors', 'guidance', 'headcount', 'capital expenditure'"
+                ),
+            },
+            "context_chars": {
+                "type": "integer",
+                "description": "Characters of context around each match (default 2000)",
+            },
+            "max_results": {
+                "type": "integer",
+                "description": "Max matches to return (default 3)",
+            },
+        },
+        "required": ["term"],
+    },
+}
+
+_READ_TOOL = {
+    "name": "read_chunk",
+    "description": (
+        "Read a chunk of the filing by document position (0–100%). "
+        "Use 0% for the cover/business overview, 20–40% for risk factors, "
+        "40–70% for MD&A and segment tables, 70–90% for financial statements, "
+        "90–100% for notes and certifications."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "start_pct": {
+                "type": "number",
+                "description": "Start position as % of document (0–100)",
+            },
+            "length_chars": {
+                "type": "integer",
+                "description": "Characters to read from start position (default 15000, max 20000)",
+            },
+        },
+        "required": ["start_pct"],
+    },
+}
+
+
+def _tool_search_filing(raw_text: str, term: str,
+                        context_chars: int = 2000, max_results: int = 3) -> str:
+    context_chars = max(500, min(int(context_chars), 5000))
+    max_results = max(1, min(int(max_results), 5))
+
+    pattern = re.compile(re.escape(term), re.IGNORECASE)
+    matches = list(pattern.finditer(raw_text))
+
+    if not matches:
+        # Retry with just the first word
+        first_word = term.split()[0] if term.split() else term
+        pattern = re.compile(re.escape(first_word), re.IGNORECASE)
+        matches = list(pattern.finditer(raw_text))
+
+    if not matches:
+        return f"'{term}' not found in filing text."
+
+    total = len(raw_text)
+    parts = []
+    for m in matches[:max_results]:
+        start = max(0, m.start() - context_chars // 2)
+        end = min(total, m.end() + context_chars // 2)
+        pct = round(m.start() / total * 100, 1)
+        parts.append(f"[~{pct}% through document]\n{raw_text[start:end]}")
+
+    return "\n\n---\n\n".join(parts)
+
+
+def _tool_read_chunk(raw_text: str, start_pct: float, length_chars: int = 15000) -> str:
+    length_chars = max(1000, min(int(length_chars), 20000))
+    total = len(raw_text)
+    start = int(total * float(start_pct) / 100)
+    end = min(total, start + length_chars)
+    return (
+        f"[Position: {start_pct:.0f}% — chars {start:,}–{end:,} of {total:,}]\n\n"
+        f"{raw_text[start:end]}"
+    )
+
+
+def _analyze_filing_agentic(accession_number: str, filing_type: str,
+                             raw_text: str) -> dict | None:
+    """Agentic 10-K/10-Q analysis: Claude navigates to relevant sections via tools.
+
+    Claude receives search_filing and read_chunk tools and iterates (max 8 turns)
+    until it has enough data to produce the structured JSON output.
+    Falls back to single-call analysis on any error.
+    """
+    prompt = FILING_PROMPTS.get(filing_type)
+    if not prompt or not raw_text:
+        return None
+
+    total_chars = len(raw_text)
+    initial_message = (
+        f"Analyze this AMZN {filing_type} filing "
+        f"(accession: {accession_number}, document length: {total_chars:,} chars).\n\n"
+        f"Use search_filing to locate specific metrics and read_chunk to browse sections. "
+        f"Suggested approach:\n"
+        f"1. read_chunk(start_pct=0, length_chars=3000) — get period/context from the cover\n"
+        f"2. search_filing('AWS') — find AWS segment revenue and growth\n"
+        f"3. search_filing('operating income') — find segment operating margins\n"
+        f"4. search_filing('guidance') or search_filing('outlook') — forward-looking language\n"
+        f"5. search_filing('risk factors') — check for new or changed risks\n\n"
+        f"Once you have sufficient data, output the JSON analysis."
+    )
+
+    messages = [{"role": "user", "content": initial_message}]
+    client = _get_client()
+
+    try:
+        for iteration in range(8):
+            response = client.messages.create(
+                model=CLAUDE_MODEL,
+                max_tokens=4096,
+                system=prompt,
+                tools=[_SEARCH_TOOL, _READ_TOOL],
+                messages=messages,
+            )
+
+            if response.stop_reason == "end_turn":
+                text = next(
+                    (b.text for b in response.content if b.type == "text"), ""
+                )
+                analysis = _extract_json(text)
+                if analysis:
+                    update_filing_analysis(accession_number, json.dumps(analysis))
+                    logger.info(
+                        "Agentic filing analysis complete: %s (%d tool turns)",
+                        accession_number, iteration,
+                    )
+                    return analysis
+                update_filing_analysis(accession_number, text)
+                return {"raw_analysis": text}
+
+            if response.stop_reason != "tool_use":
+                logger.warning(
+                    "Unexpected stop_reason '%s' for %s",
+                    response.stop_reason, accession_number,
+                )
+                break
+
+            # Execute tool calls and collect results
+            tool_results = []
+            for block in response.content:
+                if block.type != "tool_use":
+                    continue
+                inp = block.input or {}
+                if block.name == "search_filing":
+                    result = _tool_search_filing(
+                        raw_text,
+                        term=str(inp.get("term", "")),
+                        context_chars=inp.get("context_chars", 2000),
+                        max_results=inp.get("max_results", 3),
+                    )
+                elif block.name == "read_chunk":
+                    result = _tool_read_chunk(
+                        raw_text,
+                        start_pct=inp.get("start_pct", 0),
+                        length_chars=inp.get("length_chars", 15000),
+                    )
+                else:
+                    result = f"Unknown tool: {block.name}"
+
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": result,
+                })
+
+            messages.append({"role": "assistant", "content": response.content})
+            messages.append({"role": "user", "content": tool_results})
+
+        logger.warning("Filing agent exhausted iterations for %s", accession_number)
+
+    except Exception as e:
+        logger.error("Agentic filing analysis failed for %s: %s", accession_number, e)
+
+    # Fall back to single-call analysis
+    logger.info("Falling back to single-call analysis for %s", accession_number)
+    return None
+
 
 def _get_client() -> anthropic.AnthropicBedrock:
     return anthropic.AnthropicBedrock(aws_region=BEDROCK_REGION)
@@ -141,14 +346,26 @@ def _get_client() -> anthropic.AnthropicBedrock:
 
 def analyze_filing(accession_number: str, filing_type: str,
                    raw_text: str) -> dict | None:
-    """Analyze a filing using Claude. Returns parsed JSON analysis."""
+    """Analyze a filing using Claude. Returns parsed JSON analysis.
+
+    10-K and 10-Q use the agentic loop (search + read tools) so Claude can
+    navigate directly to the sections it needs. 8-K and Form 4 are short
+    enough for a single-call analysis and don't benefit from tool use.
+    """
+    if not raw_text:
+        logger.warning("No text to analyze for filing %s", accession_number)
+        return None
+
+    # Route long-form filings through the agentic navigator
+    if filing_type in ("10-K", "10-Q"):
+        result = _analyze_filing_agentic(accession_number, filing_type, raw_text)
+        if result is not None:
+            return result
+        # Fall through to single-call if agent returned None
+
     prompt = FILING_PROMPTS.get(filing_type)
     if not prompt:
         logger.warning("No prompt template for filing type: %s", filing_type)
-        return None
-
-    if not raw_text:
-        logger.warning("No text to analyze for filing %s", accession_number)
         return None
 
     try:
